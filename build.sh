@@ -22,7 +22,7 @@ mkdir -p "$OUT/res" "$OUT/classes" "$OUT/dex"
   --manifest app/src/main/AndroidManifest.xml \
   -A app/src/main/assets \
   --min-sdk-version 29 --target-sdk-version 35 \
-  --version-code 12 --version-name 2.1 \
+  --version-code 16 --version-name 2.5 \
   "$OUT/res/res.zip"
 
 # 2. Java sources (Xposed API is compile-only; provided by LSPosed at runtime)
@@ -47,7 +47,7 @@ if [ ! -f "$KEYSTORE" ]; then
     -dname "CN=PowerKeyMuse, O=jhl, C=CN" >/dev/null 2>&1
 fi
 "$BT/apksigner" sign --ks "$KEYSTORE" --ks-pass pass:android \
-  --key-pass pass:android --out "$OUT/hyperMUSE-2.1.apk" "$OUT/app-aligned.apk"
-"$BT/apksigner" verify --verbose "$OUT/hyperMUSE-2.1.apk" | head -5
-ls -la "$OUT/hyperMUSE-2.1.apk"
-sha256sum "$OUT/hyperMUSE-2.1.apk"
+  --key-pass pass:android --out "$OUT/hyperMUSE-2.5.apk" "$OUT/app-aligned.apk"
+"$BT/apksigner" verify --verbose "$OUT/hyperMUSE-2.5.apk" | head -5
+ls -la "$OUT/hyperMUSE-2.5.apk"
+sha256sum "$OUT/hyperMUSE-2.5.apk"
