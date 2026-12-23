@@ -2,6 +2,10 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="io.github.jhl.powerkeymuse">
 
+    <!-- Special access (user grants 修改系统设置): backup channel for
+         the long-press/double-click selections, Settings.System. No other permission. -->
+    <uses-permission android:name="android.permission.WRITE_SETTINGS" />
+
     <!-- See launchable apps for the picker without QUERY_ALL_PACKAGES. -->
     <queries>
         <intent>
@@ -25,12 +29,17 @@
             </intent-filter>
         </activity>
 
+        <provider
+            android:name=".ConfigProvider"
+            android:authorities="io.github.jhl.powerkeymuse.config"
+            android:exported="true" />
+
         <meta-data
             android:name="xposedmodule"
             android:value="true" />
         <meta-data
             android:name="xposeddescription"
-            android:value="HyperOS 长按电源键打开 Muse；双击电源键打开所选应用" />
+            android:value="HyperOS 长按/双击电源键打开模块内选择的应用（长按默认 Muse）" />
         <meta-data
             android:name="xposedminversion"
             android:value="82" />
