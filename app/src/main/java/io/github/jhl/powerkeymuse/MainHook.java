@@ -8,6 +8,9 @@ import android.os.Binder;
 import android.os.Bundle;
 import android.os.SystemClock;
 import android.os.UserHandle;
+import android.database.Cursor;
+import android.net.Uri;
+import android.provider.Settings;
 
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
@@ -22,8 +25,9 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
 /**
  * PowerKey Muse: on Xiaomi HyperOS, replace the "long-press power key ->
- * launch voice assistant (XiaoAi)" action with launching the Muse app
- * (com.facebook.aura).
+ * launch voice assistant (XiaoAi)" action with launching the app chosen
+ * in the module (default Muse, com.facebook.aura); double-click power
+ * key likewise launches its chosen app (none = not intercepted).
  *
  * Hook point: com.miui.server.input.util.ShortCutActionsUtils, the single
  * dispatch point for shortcut actions in system_server. We prefer its
@@ -35,7 +39,7 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
  *    shortcut (AI key, keyboard, gestures) is left untouched.
  *  - Any failure returns control to the original method (XiaoAi).
  *  - No network, no shell commands, no data collection. The only action
- *    taken is starting the Muse app's launcher activity.
+ *    taken is starting the chosen app's launcher activity.
  *  - Kill switch without reboot:
  *      su -c 'setprop persist.sys.powerkeymuse.enable 0'
  *    Set it back to 1 to re-enable.
@@ -102,48 +106,115 @@ public class MainHook implements IXposedHookLoadPackage {
         // launchVoiceAssistant is missing, the long-press fallback. When
         // the launch hook exists we ignore voice-assistant calls here so
         // one long press is never processed twice.
-        Method trigger = findBooleanMethod(clazz, "triggerFunction",
-                String.class, String.class, Bundle.class, boolean.class, String.class);
-        if (trigger == null) {
-            trigger = findBooleanMethod(clazz, "triggerFunction",
-                    String.class, String.class, Bundle.class, boolean.class);
+        // 2.2 fix: hook EVERY triggerFunction overload. 2.1 hooked only
+        // the longest (5-arg) overload, but MiuiSingleKeyRule.execute()
+        // calls the 4-arg triggerFunction(function, action, null, false),
+        // so double-click camera bypassed the hook entirely (no log).
+        int hooked = 0;
+        for (Method m : clazz.getDeclaredMethods()) {
+            if (!"triggerFunction".equals(m.getName())) continue;
+            if (Modifier.isStatic(m.getModifiers())) continue;
+            m.setAccessible(true);
+            final String sig = m.toString();
+            XposedBridge.hookMethod(m, new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    try {
+                        String function = null, source = null;
+                        Bundle extra = null;
+                        StringBuilder sb = new StringBuilder("trigger");
+                        for (int i = 0; i < param.args.length; i++) {
+                            Object a = param.args[i];
+                            sb.append(" [").append(i).append("]=")
+                              .append(a instanceof Bundle ? "Bundle" : a);
+                            if (a instanceof String) {
+                                if (function == null) function = (String) a;
+                                else if (source == null) source = (String) a;
+                            } else if (a instanceof Bundle) {
+                                extra = (Bundle) a;
+                            }
+                        }
+                        log(sb.toString());
+                        if (isDoubleClick(function, source, param.args)) {
+                            Boolean r = decideDoubleClick(param.thisObject);
+                            if (r != null) setResultCompat(param, r);
+                            return;
+                        }
+                        if (!hasLaunchHook
+                                && FUNCTION_VOICE_ASSISTANT.equals(function)) {
+                            Boolean r = decide(param.thisObject, source, extra);
+                            if (r != null) setResultCompat(param, r);
+                        }
+                    } catch (Throwable t) {
+                        log("hook error, falling back to original", t);
+                    }
+                }
+            });
+            hooked++;
+            log("hooked triggerFunction overload: " + sig);
         }
-        if (trigger == null) {
-            if (!hasLaunchHook) {
-                log("no known hook point in " + SHORTCUT_CLASS + " - module idle");
-            } else {
-                log("triggerFunction not found - double-click unavailable");
-            }
+        if (hooked == 0) {
+            log("triggerFunction not found - double-click unavailable");
             return;
         }
-        XposedBridge.hookMethod(trigger, new XC_MethodHook() {
-            @Override
-            protected void beforeHookedMethod(MethodHookParam param) {
-                try {
-                    String function = (String) param.args[0];
-                    String source = (String) param.args[1];
-                    Bundle extra = (Bundle) param.args[2];
-                    if (SOURCE_DOUBLE_CLICK_POWER.equals(source)) {
-                        Boolean r = decideDoubleClick(param.thisObject);
-                        if (r != null) param.setResult(r);
-                        return;
-                    }
-                    if (!hasLaunchHook
-                            && FUNCTION_VOICE_ASSISTANT.equals(function)) {
-                        Boolean r = decide(param.thisObject, source, extra);
-                        if (r != null) param.setResult(r);
-                    }
-                } catch (Throwable t) {
-                    log("hook error, falling back to original", t);
-                }
-            }
-        });
-        log(hasLaunchHook
-                ? "hooked triggerFunction (double-click)"
-                : "launchVoiceAssistant missing, hooked triggerFunction fallback");
+        log("hooked " + hooked + " triggerFunction overload(s) (double-click)");
+        hookCameraGesture(cl);
         if (hasLaunchHook) {
             // Prevent ART inlining the private method into its caller.
             deoptimize(clazz, "triggerFunction");
+        }
+    }
+
+    /**
+     * Extra path: AOSP GestureLauncherService.handleCameraGesture is the
+     * stock double-press-power camera gesture. If HyperOS routes camera
+     * there instead of triggerFunction, intercept it too (same debounce,
+     * so no double launch). Only when an app is selected.
+     */
+    private static void hookCameraGesture(ClassLoader cl) {
+        try {
+            Class<?> gls = XposedHelpers.findClassIfExists(
+                    "com.android.server.GestureLauncherService", cl);
+            if (gls == null) {
+                log("GestureLauncherService not found (ignored)");
+                return;
+            }
+            int n = 0;
+            for (Method m : gls.getDeclaredMethods()) {
+                if (!"handleCameraGesture".equals(m.getName())) continue;
+                m.setAccessible(true);
+                XposedBridge.hookMethod(m, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        try {
+                            StringBuilder sb = new StringBuilder(
+                                    "trigger handleCameraGesture");
+                            for (Object a : param.args) sb.append(" ").append(a);
+                            log(sb.toString());
+                            Context ctx = contextOf(param.thisObject);
+                            String pkg = doubleClickPackage(ctx);
+                            if (pkg == null || pkg.isEmpty() || !enabled()) return;
+                            if (ctx == null) {
+                                try {
+                                    Object c = XposedHelpers.getObjectField(
+                                            param.thisObject, "mContext");
+                                    if (c instanceof Context) ctx = (Context) c;
+                                } catch (Throwable ignored) {
+                                }
+                            }
+                            if (launchPackage(ctx, pkg)) {
+                                param.setResult(null);
+                            }
+                        } catch (Throwable t) {
+                            log("camera gesture hook error, falling back", t);
+                        }
+                    }
+                });
+                n++;
+            }
+            log("hooked handleCameraGesture x" + n);
+        } catch (Throwable t) {
+            log("hookCameraGesture failed (ignored)", t);
         }
     }
 
@@ -164,13 +235,13 @@ public class MainHook implements IXposedHookLoadPackage {
             if (extra != null && extra.getBoolean(EXTRA_POWER_GUIDE, false)) {
                 return null;
             }
-            boolean ok = launchMuse(contextOf(thiz));
+            boolean ok = launchLongPress(contextOf(thiz));
             sTakenOver.set(ok);
             return ok ? Boolean.TRUE : null;
         }
 
         if (SOURCE_IMPERCEPTIBLE_POWER.equals(source)) {
-            return launchMuse(contextOf(thiz)) ? Boolean.TRUE : null;
+            return launchLongPress(contextOf(thiz)) ? Boolean.TRUE : null;
         }
 
         return null;
@@ -181,48 +252,222 @@ public class MainHook implements IXposedHookLoadPackage {
      * @return null to run the original function (nothing chosen, kill
      *         switch off, or launch failed), TRUE if handled here.
      */
-    private static Boolean decideDoubleClick(Object thiz) {
-        if (!enabled()) return null;
-        String pkg = doubleClickPackage();
-        if (pkg == null || pkg.isEmpty()) return null;
-        return launchPackage(contextOf(thiz), pkg) ? Boolean.TRUE : null;
+    /** Any string arg mentioning double-click/double-press counts. */
+    private static boolean isDoubleClick(String function, String source,
+                                         Object[] args) {
+        for (Object a : args) {
+            if (!(a instanceof String)) continue;
+            String s = ((String) a).toLowerCase(java.util.Locale.ROOT);
+            if (s.contains("double")) return true;
+        }
+        return false;
     }
 
-    private static String doubleClickPackage() {
+    private static void setResultCompat(XC_MethodHook.MethodHookParam param,
+                                        Boolean r) {
+        // Overloads may return boolean or void; only set for boolean.
+        try {
+            Class<?> rt = ((Method) param.method).getReturnType();
+            if (rt == boolean.class || rt == Boolean.class) {
+                param.setResult(r);
+            } else {
+                param.setResult(null);
+            }
+        } catch (Throwable t) {
+            param.setResult(r);
+        }
+    }
+
+    /**
+     * Long-press: launch chosen app; empty/Muse selection = Muse.
+     * Failure returns false so caller falls back to XiaoAi.
+     */
+    private static boolean launchLongPress(Context ctx) {
+        String pkg = longPressPackage(ctx);
+        log("long-press selected pkg=" + pkg);
+        if (pkg == null || pkg.isEmpty() || MUSE_PACKAGE.equals(pkg)) {
+            return launchMuse(ctx);
+        }
+        boolean ok = launchPackage(ctx, pkg, "long-press");
+        log("long-press: launch " + pkg + " -> " + ok);
+        return ok;
+    }
+
+    private static Boolean decideDoubleClick(Object thiz) {
+        if (!enabled()) {
+            log("double-click: kill switch off, falling back");
+            return null;
+        }
+        String pkg = doubleClickPackage(contextOf(thiz));
+        log("double-click: selected pkg=" + pkg);
+        if (pkg == null || pkg.isEmpty()) {
+            log("double-click: no app selected (prefs unreadable?), falling back");
+            return null;
+        }
+        boolean ok = launchPackage(contextOf(thiz), pkg);
+        log("double-click: launch " + pkg + " -> " + ok);
+        return ok ? Boolean.TRUE : null;
+    }
+
+    /**
+     * Read selection from all channels, pick freshest by timestamp.
+     * XSharedPreferences alone returned null on HyperOS 4 (2.2 log)
+     * although the user had selected an app, so 2.3 adds
+     * Settings.System, a read-only ContentProvider in the module app,
+     * and an external-storage file. Empty pkg with newest ts = cleared.
+     */
+    private static String doubleClickPackage(Context ctx) {
+        return selectedPackage(ctx, "double-click",
+                MainActivity.SETTINGS_KEY, ConfigProvider.URI,
+                MainActivity.EXTERNAL_FILE, MainActivity.KEY_DOUBLE_PACKAGE);
+    }
+
+    private static String longPressPackage(Context ctx) {
+        return selectedPackage(ctx, "long-press",
+                MainActivity.SETTINGS_KEY_LONG, ConfigProvider.URI_LONG,
+                MainActivity.EXTERNAL_FILE_LONG, MainActivity.KEY_LONG_PACKAGE);
+    }
+
+    private static String selectedPackage(Context ctx, String kind,
+            String settingsKey, Uri providerUri,
+            String externalFile, String xprefsKey) {
+        String bestPkg = null;
+        long bestTs = -1;
+        String bestChannel = "none";
+        StringBuilder seen = new StringBuilder();
+
+        // 1. Settings.System
+        try {
+            if (ctx != null) {
+                String v = Settings.System.getString(
+                        ctx.getContentResolver(), settingsKey);
+                long[] ts = new long[1];
+                String pkg = parseValue(v, ts);
+                seen.append(" settings=").append(v);
+                if (v != null && ts[0] > bestTs) {
+                    bestTs = ts[0]; bestPkg = pkg; bestChannel = "settings";
+                }
+            }
+        } catch (Throwable t) {
+            seen.append(" settingsErr=").append(t);
+        }
+        // 2. ContentProvider in module app
+        Cursor cursor = null;
+        try {
+            if (ctx != null) {
+                cursor = ctx.getContentResolver().query(
+                        providerUri, null, null, null, null);
+                if (cursor != null && cursor.moveToFirst()) {
+                    String pkg = cursor.getString(0);
+                    long ts = cursor.getLong(1);
+                    seen.append(" provider=").append(pkg).append("|").append(ts);
+                    if (ts > bestTs) {
+                        bestTs = ts; bestPkg = pkg; bestChannel = "provider";
+                    }
+                } else {
+                    seen.append(" provider=empty");
+                }
+            }
+        } catch (Throwable t) {
+            seen.append(" providerErr=").append(t);
+        } finally {
+            if (cursor != null) try { cursor.close(); } catch (Throwable ignored) {}
+        }
+        // 3. External file
+        try {
+            String[] paths = {
+                "/storage/emulated/0/Android/data/" + MODULE_PACKAGE
+                        + "/files/" + externalFile,
+                "/sdcard/Android/data/" + MODULE_PACKAGE
+                        + "/files/" + externalFile,
+            };
+            for (String path : paths) {
+                java.io.File f = new java.io.File(path);
+                if (!f.exists()) continue;
+                byte[] buf = new byte[(int) Math.min(f.length(), 4096)];
+                java.io.FileInputStream in = new java.io.FileInputStream(f);
+                int n = in.read(buf);
+                in.close();
+                String v = n > 0 ? new String(buf, 0, n, "UTF-8").trim() : "";
+                long[] ts = new long[1];
+                String pkg = parseValue(v, ts);
+                seen.append(" file=").append(v);
+                if (ts[0] > bestTs) {
+                    bestTs = ts[0]; bestPkg = pkg; bestChannel = "file";
+                }
+                break;
+            }
+        } catch (Throwable t) {
+            seen.append(" fileErr=").append(t);
+        }
+        // 4. Legacy XSharedPreferences (ts=0, only if nothing else)
         try {
             XSharedPreferences prefs =
                     new XSharedPreferences(MODULE_PACKAGE, MainActivity.PREFS_NAME);
             prefs.reload();
-            return prefs.getString(MainActivity.KEY_DOUBLE_PACKAGE, null);
+            String pkg = prefs.getString(xprefsKey, null);
+            seen.append(" xprefs=").append(pkg);
+            if (bestTs < 0 && pkg != null) {
+                bestTs = 0; bestPkg = pkg; bestChannel = "xprefs";
+            }
         } catch (Throwable t) {
-            log("reading double-click prefs failed", t);
-            return null;
+            seen.append(" xprefsErr=").append(t);
         }
+        log(kind + " channels:" + seen
+                + " -> pkg=" + bestPkg + " via " + bestChannel);
+        return bestPkg;
+    }
+
+    private static String parseValue(String v, long[] tsOut) {
+        tsOut[0] = 0;
+        if (v == null) return null;
+        int i = v.lastIndexOf('|');
+        if (i < 0) return v.trim();
+        try {
+            tsOut[0] = Long.parseLong(v.substring(i + 1).trim());
+        } catch (Throwable ignored) {
+        }
+        return v.substring(0, i).trim();
     }
 
     private static boolean launchPackage(Context ctx, String pkg) {
+        return launchPackage(ctx, pkg, "double-click");
+    }
+
+    private static boolean launchPackage(Context ctx, String pkg, String kind) {
         if (ctx == null) {
             log("no context, falling back");
             return false;
         }
+        boolean longPress = "long-press".equals(kind);
         long now = SystemClock.uptimeMillis();
-        if (now - sLastDoubleLaunch < DEBOUNCE_MS) return true;
+        if (now - (longPress ? sLastLaunch : sLastDoubleLaunch) < DEBOUNCE_MS) {
+            return true;
+        }
         long ident = Binder.clearCallingIdentity();
         try {
             Intent intent = ctx.getPackageManager().getLaunchIntentForPackage(pkg);
             if (intent == null) {
-                log("double-click app not installed/enabled: " + pkg
+                log(kind + " app not installed/enabled: " + pkg
                         + ", falling back");
                 return false;
             }
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
                     | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
+            boolean locked = false;
+            try {
+                KeyguardManager km = ctx.getSystemService(KeyguardManager.class);
+                locked = km != null && km.isKeyguardLocked();
+            } catch (Throwable ignored) {
+            }
             startAsCurrentUser(ctx, intent);
-            sLastDoubleLaunch = now;
-            log("double-click launched " + pkg);
+            if (longPress) sLastLaunch = now; else sLastDoubleLaunch = now;
+            log(kind + " launched " + pkg
+                    + (locked ? " (keyguard locked)" : ""));
+            if (locked) requestUnlockPrompt();
             return true;
         } catch (Throwable t) {
-            log("double-click launch failed, falling back", t);
+            log(kind + " launch failed, falling back", t);
             return false;
         } finally {
             Binder.restoreCallingIdentity(ident);
